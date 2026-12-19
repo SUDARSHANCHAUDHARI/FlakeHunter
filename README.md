@@ -15,6 +15,9 @@ A test that fails once in twenty runs is hard to catch by hand. Put `flakehunter
 - Runs any command N times (`-n`), optionally several at once (`-j`)
 - Records exit code, duration and output for every run
 - Kills a run that takes too long (`--timeout`) and counts it as failed
+- Runs each command in its own process group, so a timeout or Ctrl-C also stops the processes your test started (POSIX; on Windows only the command itself is stopped)
+- Keeps the first and last 128 KB of a failed run's output, so a noisy test cannot fill memory
+- Gives each run its own output, even with `-j`, and closes stdin so a test cannot wait for input
 - Flakiness score from 0 (all runs agree) to 1 (50/50 split)
 - Verdict: `stable`, `flaky` or `always failing`
 - Shows the first difference between two failures, ignoring numbers, addresses and ids that change every run
@@ -58,6 +61,8 @@ First differing failure output (run 2 vs run 3):
   -AssertionError: expected total 42.00 but cart was still loading after 833 ms
   +TimeoutError: payment widget did not appear within 455 ms
 ```
+
+Exit codes: `0` stable, `1` flaky, `3` always failing, `2` for a bad option or a `--cwd` that is not a folder, `126` if the command is not executable, `127` if it is not found, `130` after Ctrl-C or SIGTERM (all runs are stopped). Check the version with `python3 flakehunter.py --version`.
 
 The score is `1 - |passed - failed| / runs`. Parallel runs share the machine and any files your test touches, so keep `-j` at 1 for tests that are not isolated.
 
