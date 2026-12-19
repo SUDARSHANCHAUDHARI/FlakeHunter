@@ -5,14 +5,21 @@ Standard library only.
 """
 
 import argparse
+import collections
 import difflib
 import json
+import os
 import re
-import unicodedata
+import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+
+__version__ = "1.0.0"
 
 EXIT_STABLE = 0
 EXIT_FLAKY = 1
@@ -21,39 +28,174 @@ TAIL_LINES = 25
 DIFF_LINES = 40
 
 
+HEAD_BYTES = 128 * 1024
+TAIL_BYTES = 128 * 1024
+EXIT_INTERRUPTED = 130
+EXIT_NOT_FOUND = 127
+EXIT_USAGE = 2
+
+_lock = threading.Lock()
+_active = set()
+_stop = threading.Event()
+_POSIX = os.name == "posix"
+
+
+def kill_tree(proc):
+    """Kill the command and everything it started (its whole process group on POSIX)."""
+    try:
+        if _POSIX:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def kill_all():
+    """Stop every run that is in flight and make queued runs skip."""
+    _stop.set()
+    with _lock:
+        procs = list(_active)
+    for proc in procs:
+        kill_tree(proc)
+
+
+class Capture(threading.Thread):
+    """Drain a pipe, keeping only the first and last bytes so huge output stays bounded."""
+
+    def __init__(self, stream, head=HEAD_BYTES, tail=TAIL_BYTES):
+        super().__init__(daemon=True)
+        self.stream, self.head_max, self.tail_max = stream, head, tail
+        self.head = bytearray()
+        self.tail = collections.deque()
+        self.tail_len = 0
+        self.dropped = 0
+
+    def run(self):
+        while True:
+            try:
+                chunk = self.stream.read1(65536)
+            except (OSError, ValueError):
+                break
+            if not chunk:
+                break
+            room = self.head_max - len(self.head)
+            if room > 0:
+                self.head += chunk[:room]
+                chunk = chunk[room:]
+            if chunk:
+                self.tail.append(chunk)
+                self.tail_len += len(chunk)
+                while self.tail_len > self.tail_max:
+                    excess = self.tail_len - self.tail_max
+                    first = self.tail[0]
+                    if len(first) <= excess:
+                        self.tail.popleft()
+                        self.dropped += len(first)
+                        self.tail_len -= len(first)
+                    else:
+                        self.tail[0] = first[excess:]
+                        self.dropped += excess
+                        self.tail_len -= excess
+
+    def text(self):
+        parts = [bytes(self.head)]
+        if self.dropped:
+            parts.append(("\n[flakehunter] %d bytes of output omitted\n" % self.dropped).encode())
+        parts.extend(self.tail)
+        return b"".join(parts).decode("utf-8", "replace")
+
+
 def run_once(index, cmd, cwd=None, timeout=None):
-    """Run the command once and return a result dict."""
+    """Run the command once and return a result dict (output is kept for failed runs only)."""
     start = time.monotonic()
     timed_out = False
+    code = None
+    output = ""
+    if _stop.is_set():
+        return None
+    kwargs = {"start_new_session": True} if _POSIX else {}
     try:
-        proc = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout,
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, **kwargs
         )
-        code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        code = None
-        parts = [exc.stdout or "", exc.stderr or ""]
-        output = "".join(x.decode("utf-8", "replace") if isinstance(x, bytes) else x for x in parts)
-        output += "\n[flakehunter] timed out after %ss" % timeout
     except OSError as exc:
-        code, output = None, "[flakehunter] could not start command: %s" % exc
+        proc = None
+        output = "[flakehunter] could not start command: %s" % exc
+    if proc is not None:
+        capture = Capture(proc.stdout)
+        capture.start()
+        with _lock:
+            _active.add(proc)
+        if _stop.is_set():
+            kill_tree(proc)
+        try:
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_tree(proc)
+                proc.wait()
+            kill_tree(proc)  # stragglers the command left behind
+            capture.join(5)
+        except BaseException:
+            kill_tree(proc)
+            proc.wait()
+            raise
+        finally:
+            with _lock:
+                _active.discard(proc)
+            proc.stdout.close()
+        output = capture.text()
+        if timed_out:
+            output += "\n[flakehunter] timed out after %ss" % timeout
+    passed = code == 0
     return {
         "run": index,
-        "passed": code == 0,
+        "passed": passed,
         "exit_code": code,
         "timed_out": timed_out,
         "duration": round(time.monotonic() - start, 4),
-        "output": output,
+        "output": "" if passed else output,
     }
 
 
 def run_all(cmd, runs, jobs=1, cwd=None, timeout=None):
-    if jobs <= 1:
-        return [run_once(i, cmd, cwd, timeout) for i in range(1, runs + 1)]
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(run_once, i, cmd, cwd, timeout) for i in range(1, runs + 1)]
-        return [f.result() for f in futures]
+    """Run the command `runs` times. Raises KeyboardInterrupt after stopping every child."""
+    _stop.clear()
+    pool = None
+    try:
+        if jobs <= 1:
+            results = [run_once(i, cmd, cwd, timeout) for i in range(1, runs + 1)]
+        else:
+            pool = ThreadPoolExecutor(max_workers=jobs)
+            futures = [pool.submit(run_once, i, cmd, cwd, timeout) for i in range(1, runs + 1)]
+            results = [f.result() for f in futures]
+    except BaseException:
+        kill_all()
+        if pool is not None:
+            pool.shutdown(wait=True)
+        raise
+    if pool is not None:
+        pool.shutdown()
+    return [r for r in results if r is not None]
+
+
+def check_command(cmd, cwd=None):
+    """Return an error string and exit code when the command or --cwd cannot work, else None."""
+    if cwd is not None and not os.path.isdir(cwd):
+        return "--cwd %s is not a directory" % cwd, EXIT_USAGE
+    exe = cmd[0]
+    if os.sep in exe or (os.altsep and os.altsep in exe):
+        found = exe if os.path.isabs(exe) or cwd is None else os.path.join(cwd, exe)
+        if not os.path.exists(found):
+            return "command not found: %s" % exe, EXIT_NOT_FOUND
+        if not os.access(found, os.X_OK) or os.path.isdir(found):
+            return "cannot execute: %s" % exe, 126
+    elif shutil.which(exe) is None:
+        return "command not found: %s" % exe, EXIT_NOT_FOUND
+    return None
 
 
 def _escape_char(ch):
@@ -185,6 +327,7 @@ def parse_args(argv):
     p.add_argument("-j", "--jobs", type=int, default=1, help="run this many at once (default 1)")
     p.add_argument("--timeout", type=float, help="seconds before one run is killed and counted as failed")
     p.add_argument("--cwd", help="working directory for the command")
+    p.add_argument("--version", action="version", version="flakehunter " + __version__)
     p.add_argument("--json", action="store_true", help="print the report as JSON")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- then the test command")
     args = p.parse_args(argv)
@@ -196,12 +339,22 @@ def parse_args(argv):
         p.error("--runs must be at least 1")
     if args.jobs < 1:
         p.error("--jobs must be at least 1")
+    if args.timeout is not None and args.timeout <= 0:
+        p.error("--timeout must be greater than 0")
     return args
 
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    results = run_all(args.cmd, args.runs, jobs=args.jobs, cwd=args.cwd, timeout=args.timeout)
+    problem = check_command(args.cmd, args.cwd)
+    if problem:
+        print("flakehunter: %s" % problem[0], file=sys.stderr)
+        return problem[1]
+    try:
+        results = run_all(args.cmd, args.runs, jobs=args.jobs, cwd=args.cwd, timeout=args.timeout)
+    except KeyboardInterrupt:
+        print("\nflakehunter: interrupted, all runs stopped.", file=sys.stderr)
+        return EXIT_INTERRUPTED
     report = build_report(args.cmd, results)
     if args.json:
         print(json.dumps(report, indent=2))
@@ -211,4 +364,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    def _terminate(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _terminate)
     sys.exit(main())
